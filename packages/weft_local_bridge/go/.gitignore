@@ -1,0 +1,4 @@
+cmd/tgspike/tgspike
+cmd/tgspike/data/
+cmd/tgspike/.go/
+cmd/tgspike/*.log
