@@ -142,7 +142,7 @@ func (c *Connector) DisplayName(userID id.UserID) string {
 
 // SendText injects a message from the local user into the bridge, exactly as
 // if a homeserver had delivered it over an appservice transaction.
-func (c *Connector) SendText(ctx context.Context, roomID id.RoomID, text string) bridgev2.EventHandlingResult {
+func (c *Connector) SendText(ctx context.Context, roomID id.RoomID, text string) (id.EventID, bridgev2.EventHandlingResult) {
 	evt := &event.Event{
 		Sender:    c.UserID,
 		Type:      event.EventMessage,
@@ -159,7 +159,7 @@ func (c *Connector) SendText(ctx context.Context, roomID id.RoomID, text string)
 		Kind: "timeline", RoomID: roomID, EventID: evt.ID, Sender: evt.Sender,
 		Type: evt.Type.Type, Content: marshalContent(&evt.Content), Timestamp: evt.Timestamp,
 	})
-	return c.Bridge.QueueMatrixEvent(ctx, evt)
+	return evt.ID, c.Bridge.QueueMatrixEvent(ctx, evt)
 }
 
 // ---- bridgev2.MatrixConnector ----
