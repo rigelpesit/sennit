@@ -17,6 +17,7 @@ workspace:
   - packages/weft_call
   - packages/weft_design
   - packages/weft_domain
+  - packages/weft_local_bridge
   - packages/weft_matrix
   - packages/weft_mcp
   - packages/weft_merge

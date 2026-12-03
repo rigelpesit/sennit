@@ -145,7 +145,7 @@ jobs:
       - name: Test the pure-Dart packages
         run: |
           set -e
-          for pkg in weft_domain weft_merge weft_search weft_bridges weft_transcribe weft_mcp weft_attachments weft_notify weft_share weft_snapshot weft_richtext weft_sms weft_call weft_backup weft_autoreply weft_sync; do
+          for pkg in weft_domain weft_merge weft_search weft_bridges weft_transcribe weft_mcp weft_attachments weft_notify weft_share weft_snapshot weft_richtext weft_sms weft_call weft_backup weft_autoreply weft_sync weft_local_bridge; do
             if [ -d "packages/$pkg/test" ]; then
               echo "::group::$pkg"
               (cd "packages/$pkg" && dart test --reporter expanded)
