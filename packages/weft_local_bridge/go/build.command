@@ -16,6 +16,9 @@ if command -v go >/dev/null 2>&1; then GO=go; else
   fi
 fi
 echo "== $($GO version) =="
+# Files copied in from Claude's workspace can arrive non-writable on macOS; make our own writable copies.
+chmod -R u+w . 2>/dev/null || true
+for f in go.mod go.sum; do cp "$f" "$f.tmp" && mv -f "$f.tmp" "$f"; done
 $GO mod tidy
 case "$(uname -s)" in Darwin) EXT=dylib;; *) EXT=so;; esac
 echo "== Building cmd/tgspike =="

@@ -3,6 +3,7 @@ module github.com/rigelpesit/sennit/packages/weft_local_bridge/go
 go 1.27.0
 
 require (
+	github.com/rs/xid v1.6.0
 	github.com/rs/zerolog v1.35.1
 	go.mau.fi/mautrix-telegram v0.2611.1-0.20261202140927-5f8c29b43db0
 	go.mau.fi/util v0.11.2-0.20261123232031-42f343a1bef8
@@ -26,7 +27,6 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mattn/go-sqlite3 v1.14.53 // indirect
 	github.com/petermattis/goid v0.0.0-20261109124353-7cfa343ad0ab // indirect
-	github.com/rs/xid v1.6.0 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e // indirect
 	github.com/tidwall/gjson v1.20.0 // indirect
