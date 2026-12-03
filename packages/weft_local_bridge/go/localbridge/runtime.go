@@ -24,6 +24,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/networkid"
+	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/id"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector"
@@ -32,7 +33,8 @@ import (
 )
 
 type Config struct {
-	DataDir         string `json:"data_dir"`
+	DataDir string `json:"data_dir"`
+	// Leave both empty to use TG_APP_ID/TG_APP_HASH or the credentials file.
 	TelegramAPIID   int    `json:"telegram_api_id"`
 	TelegramAPIHash string `json:"telegram_api_hash"`
 	DeviceModel     string `json:"device_model,omitempty"`
@@ -78,6 +80,8 @@ type loginProc struct {
 	lock sync.Mutex
 	proc bridgev2.LoginProcess
 	step *bridgev2.LoginStep
+	// override is the account being signed in again, if any.
+	override *bridgev2.UserLogin
 }
 
 // Start opens (or creates) the bridge database under cfg.DataDir, starts the
@@ -86,8 +90,8 @@ func Start(ctx context.Context, cfg Config, sink localmatrix.Sink, logOut io.Wri
 	if cfg.DataDir == "" {
 		return nil, errors.New("data_dir is required")
 	}
-	if cfg.TelegramAPIID == 0 || cfg.TelegramAPIHash == "" {
-		return nil, errors.New("telegram_api_id and telegram_api_hash are required")
+	if err := fillTelegramCredentials(&cfg); err != nil {
+		return nil, err
 	}
 	mediaDir := filepath.Join(cfg.DataDir, "media")
 	if err := os.MkdirAll(mediaDir, 0o700); err != nil {
@@ -167,23 +171,51 @@ func (r *Runtime) Stop() {
 
 func (r *Runtime) LoginFlows() []bridgev2.LoginFlow { return r.TG.GetLoginFlows() }
 
-func (r *Runtime) StartLogin(ctx context.Context, flowID string) (string, *bridgev2.LoginStep, error) {
+// StartLogin begins flowID. A non-empty reloginID signs that existing account
+// in again, which keeps its chats.
+func (r *Runtime) StartLogin(ctx context.Context, flowID, reloginID string) (string, *bridgev2.LoginStep, error) {
+	var override *bridgev2.UserLogin
+	if reloginID != "" {
+		var err error
+		if override, err = r.userLogin(ctx, reloginID); err != nil {
+			return "", nil, err
+		}
+	}
 	proc, err := r.TG.CreateLogin(ctx, r.User, flowID)
 	if err != nil {
 		return "", nil, err
 	}
-	step, err := proc.Start(ctx)
+	var step *bridgev2.LoginStep
+	if p, ok := proc.(bridgev2.LoginProcessWithOverride); ok && override != nil {
+		step, err = p.StartWithOverride(ctx, override)
+	} else {
+		step, err = proc.Start(ctx)
+	}
 	if err != nil {
 		proc.Cancel()
 		return "", nil, err
 	}
 	loginID := xid.New().String()
-	if step.Type != bridgev2.LoginStepTypeComplete {
+	if step.Type == bridgev2.LoginStepTypeComplete {
+		r.dropOverridden(ctx, override, step)
+	} else {
 		r.loginsLock.Lock()
-		r.logins[loginID] = &loginProc{proc: proc, step: step}
+		r.logins[loginID] = &loginProc{proc: proc, step: step, override: override}
 		r.loginsLock.Unlock()
 	}
 	return loginID, step, nil
+}
+
+// dropOverridden removes the account a relogin was for when the person signed
+// in to a different one instead, as the provisioning API does.
+func (r *Runtime) dropOverridden(ctx context.Context, override *bridgev2.UserLogin, step *bridgev2.LoginStep) {
+	if override == nil || override.ID == step.CompleteParams.UserLoginID {
+		return
+	}
+	override.Delete(ctx, status.BridgeState{
+		StateEvent: status.StateLoggedOut,
+		Reason:     "LOGIN_OVERRIDDEN",
+	}, bridgev2.DeleteOpts{LogoutRemote: true})
 }
 
 func (r *Runtime) getLogin(loginID, stepID string) (*loginProc, error) {
@@ -201,7 +233,7 @@ func (r *Runtime) getLogin(loginID, stepID string) (*loginProc, error) {
 	return lp, nil // returned locked
 }
 
-func (r *Runtime) finishStep(loginID string, lp *loginProc, step *bridgev2.LoginStep, err error) (*bridgev2.LoginStep, error) {
+func (r *Runtime) finishStep(ctx context.Context, loginID string, lp *loginProc, step *bridgev2.LoginStep, err error) (*bridgev2.LoginStep, error) {
 	if err != nil {
 		lp.lock.Unlock()
 		r.CancelLogin(loginID)
@@ -213,6 +245,7 @@ func (r *Runtime) finishStep(loginID string, lp *loginProc, step *bridgev2.Login
 		r.loginsLock.Lock()
 		delete(r.logins, loginID)
 		r.loginsLock.Unlock()
+		r.dropOverridden(ctx, lp.override, step)
 	}
 	return step, nil
 }
@@ -243,7 +276,7 @@ func (r *Runtime) SubmitStep(ctx context.Context, loginID, stepID string, input 
 		lp.lock.Unlock()
 		return nil, ErrWrongType
 	}
-	return r.finishStep(loginID, lp, step, err)
+	return r.finishStep(ctx, loginID, lp, step, err)
 }
 
 // WaitStep blocks until a display_and_wait step (e.g. a QR code) moves on.
@@ -258,7 +291,7 @@ func (r *Runtime) WaitStep(ctx context.Context, loginID, stepID string) (*bridge
 		return nil, ErrWrongType
 	}
 	step, err := p.Wait(ctx)
-	return r.finishStep(loginID, lp, step, err)
+	return r.finishStep(ctx, loginID, lp, step, err)
 }
 
 func (r *Runtime) CancelLogin(loginID string) {
@@ -272,15 +305,23 @@ func (r *Runtime) CancelLogin(loginID string) {
 }
 
 func (r *Runtime) Logout(ctx context.Context, userLoginID string) error {
-	ul, err := r.Bridge.GetExistingUserLoginByID(ctx, networkid.UserLoginID(userLoginID))
+	ul, err := r.userLogin(ctx, userLoginID)
 	if err != nil {
 		return err
 	}
-	if ul == nil || ul.UserMXID != LocalUser {
-		return ErrUnknownLogin
-	}
 	ul.Logout(ctx)
 	return nil
+}
+
+func (r *Runtime) userLogin(ctx context.Context, userLoginID string) (*bridgev2.UserLogin, error) {
+	ul, err := r.Bridge.GetExistingUserLoginByID(ctx, networkid.UserLoginID(userLoginID))
+	if err != nil {
+		return nil, err
+	}
+	if ul == nil || ul.UserMXID != LocalUser {
+		return nil, ErrUnknownLogin
+	}
+	return ul, nil
 }
 
 // ---- chats ----

@@ -30,17 +30,14 @@ var (
 
 func main() {
 	flag.Parse()
-	apiID, _ := strconv.Atoi(os.Getenv("TG_API_ID"))
 	a := &app{in: bufio.NewReader(os.Stdin)}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rt, err := localbridge.Start(ctx, localbridge.Config{
-		DataDir:         *dataDir,
-		TelegramAPIID:   apiID,
-		TelegramAPIHash: os.Getenv("TG_API_HASH"),
-		DeviceModel:     "tgspike",
-		Debug:           *debug,
+		DataDir:     *dataDir,
+		DeviceModel: "tgspike",
+		Debug:       *debug,
 	}, a.onEvent, nil)
 	if err != nil {
 		fatal(err.Error() + " (API ID/hash: https://my.telegram.org/apps)")
@@ -135,7 +132,7 @@ func (a *app) login(ctx context.Context) error {
 	if choice < 1 || choice > len(flows) {
 		choice = 1
 	}
-	loginID, step, err := a.rt.StartLogin(ctx, flows[choice-1].ID)
+	loginID, step, err := a.rt.StartLogin(ctx, flows[choice-1].ID, "")
 	for err == nil {
 		if step.Instructions.Text != "" {
 			fmt.Println(step.Instructions.Text)

@@ -2,7 +2,7 @@
 """Smoke-test libweftbridge through its C ABI, the same way Dart FFI will.
 
 Usage: python3 test/smoke_capi.py [data_dir] [--send ROOM_ID TEXT]
-Needs TG_API_ID / TG_API_HASH and an existing login in data_dir
+Needs Telegram credentials (see ../README.md) and an existing login in data_dir
 (log in once with cmd/tgspike, which uses the same data dir layout).
 """
 import ctypes, json, os, sys, time, platform
@@ -33,8 +33,7 @@ lib.wb_set_event_callback(on_event)
 
 args = sys.argv[1:]
 data_dir = args[0] if args and not args[0].startswith("--") else os.path.join(os.path.dirname(__file__), "..", "cmd", "tgspike", "data")
-print("start:", call("start", data_dir=os.path.abspath(data_dir),
-                     telegram_api_id=int(os.environ["TG_API_ID"]), telegram_api_hash=os.environ["TG_API_HASH"]))
+print("start:", call("start", data_dir=os.path.abspath(data_dir)))
 who = call("whoami")
 print("whoami: network=%s flows=%s logins=%s" % (who["network"]["displayname"],
       [f["id"] for f in who["login_flows"]], [(l["id"], l["name"]) for l in who["logins"]]))

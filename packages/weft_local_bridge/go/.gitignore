@@ -3,3 +3,5 @@
 libweftbridge.*
 cmd/tgspike/tgspike
 cmd/tgspike/data/
+telegram.env*
+*.env

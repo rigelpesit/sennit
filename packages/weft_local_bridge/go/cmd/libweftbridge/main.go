@@ -15,14 +15,16 @@
 //
 // Events are delivered one at a time, in order, from a single Go thread. The
 // callback OWNS the string it receives and must release it with wb_free; this
-// lets Dart use NativeCallable.listener, which runs the callback later.
+// lets Dart use NativeCallable.listener, which runs the callback later. The
+// callback must not call wb_set_event_callback. Pass NULL to unregister.
 //
 // Methods:
 //
-//	start         {data_dir, telegram_api_id, telegram_api_hash, device_model?, debug?}
+//	start         {data_dir, telegram_api_id?, telegram_api_hash?, device_model?, debug?}
+//	              (without the credentials: see localbridge/credentials.go)
 //	stop          {}
 //	whoami        {}                                   -> provisioning v3 whoami shape
-//	start_login   {flow_id}                            -> v3 login step (with login_id)
+//	start_login   {flow_id, relogin_id?}               -> v3 login step (with login_id)
 //	submit_step   {login_id, step_id, input: {..}}     -> v3 login step
 //	wait_step     {login_id, step_id}                  -> v3 login step
 //	cancel_login  {login_id}
@@ -49,6 +51,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/id"
 
 	"github.com/rigelpesit/sennit/packages/weft_local_bridge/go/localbridge"
@@ -74,13 +77,13 @@ func init() {
 // deliverEvents hands events to the host one by one, in order.
 func deliverEvents() {
 	for data := range events {
+		// Held across the call, so that once wb_set_event_callback returns the
+		// previous callback is not running and the host may release it.
 		cbLock.RLock()
-		f := cb
-		cbLock.RUnlock()
-		if f == nil {
-			continue
+		if cb != nil {
+			C.wb_invoke(cb, C.CString(string(data))) // host frees with wb_free
 		}
-		C.wb_invoke(f, C.CString(string(data))) // host frees with wb_free
+		cbLock.RUnlock()
 	}
 }
 
@@ -133,6 +136,10 @@ func wb_call(req *C.char) *C.char {
 }
 
 func errorCode(err error) string {
+	// The network's own code (FI.MAU.TELEGRAM.…), as the provisioning API sends.
+	if respErr, ok := errors.AsType[bridgev2.RespError](err); ok && respErr.ErrCode != "" {
+		return respErr.ErrCode
+	}
 	switch {
 	case errors.Is(err, errNotStarted):
 		return "NOT_STARTED"
@@ -200,12 +207,13 @@ func dispatch(method string, raw jsontext.Value) (any, error) {
 		return r.Whoami(), nil
 	case "start_login":
 		p, err := params[struct {
-			FlowID string `json:"flow_id"`
+			FlowID    string `json:"flow_id"`
+			ReloginID string `json:"relogin_id"`
 		}](raw)
 		if err != nil {
 			return nil, err
 		}
-		loginID, step, err := r.StartLogin(ctx, p.FlowID)
+		loginID, step, err := r.StartLogin(ctx, p.FlowID, p.ReloginID)
 		if err != nil {
 			return nil, err
 		}
