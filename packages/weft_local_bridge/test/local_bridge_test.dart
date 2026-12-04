@@ -54,6 +54,14 @@ void main() {
         ),
       );
 
+      // History and read markers work before anything has been synced.
+      expect(await bridge.call('list_chats'), isEmpty);
+      expect(
+        await bridge.call('list_messages', {'room_id': '!none:local'}),
+        isEmpty,
+      );
+      await bridge.call('mark_read', {'room_id': '!none:local'});
+
       await bridge.close();
       expect(() => bridge.call('whoami'), throwsStateError);
     },

@@ -74,6 +74,8 @@ type Runtime struct {
 
 	loginsLock sync.Mutex
 	logins     map[string]*loginProc
+
+	history *history
 }
 
 type loginProc struct {
@@ -141,18 +143,24 @@ func Start(ctx context.Context, cfg Config, sink localmatrix.Sink, logOut io.Wri
 		return nil, err
 	}
 
-	lm := localmatrix.New("local", LocalUser, mediaDir, sink, log)
+	hist, err := openHistory(ctx, cfg.DataDir, log)
+	if err != nil {
+		return nil, fmt.Errorf("open history: %w", err)
+	}
+	lm := localmatrix.New("local", LocalUser, mediaDir, hist.wrap(sink), log)
 	br := bridgev2.NewBridge("", db, log, &bcfg, lm, tc, commands.NewProcessor)
 	if err = br.Start(ctx); err != nil {
+		hist.db.Close()
 		return nil, fmt.Errorf("start bridge: %w", err)
 	}
 	user, err := br.GetUserByMXID(ctx, LocalUser)
 	if err != nil {
 		br.StopWithTimeout(5 * time.Second)
+		hist.db.Close()
 		return nil, err
 	}
 	return &Runtime{
-		Bridge: br, TG: tc, LM: lm, User: user, Log: log,
+		Bridge: br, TG: tc, LM: lm, User: user, Log: log, history: hist,
 		logins: make(map[string]*loginProc),
 	}, nil
 }
@@ -165,6 +173,7 @@ func (r *Runtime) Stop() {
 	}
 	r.loginsLock.Unlock()
 	r.Bridge.StopWithTimeout(5 * time.Second)
+	r.history.db.Close()
 }
 
 // ---- logins (same model as the bridgev2 provisioning API) ----
@@ -332,6 +341,13 @@ type Chat struct {
 	IsDM        bool               `json:"is_dm"`
 	OtherUserID id.UserID          `json:"other_user_id,omitempty"`
 	PortalID    networkid.PortalID `json:"portal_id"`
+	// The other person in a DM, as the network describes them: their name,
+	// and identifiers such as "tel:+4917…" that let the app merge them with
+	// the same person elsewhere.
+	OtherUserName        string       `json:"other_user_name,omitempty"`
+	OtherUserIdentifiers []string     `json:"other_user_identifiers,omitempty"`
+	LastMessage          *StoredEvent `json:"last_message,omitempty"`
+	Unread               int          `json:"unread"`
 }
 
 func (r *Runtime) Chats(ctx context.Context) ([]Chat, error) {
@@ -345,6 +361,19 @@ func (r *Runtime) Chats(ctx context.Context) ([]Chat, error) {
 		if p.OtherUserID != "" {
 			c.IsDM = true
 			c.OtherUserID = r.LM.FormatGhostMXID(p.OtherUserID)
+			if g, _ := r.Bridge.GetExistingGhostByID(ctx, p.OtherUserID); g != nil {
+				c.OtherUserName = g.Name
+				c.OtherUserIdentifiers = g.Identifiers
+			}
+		}
+		if c.LastMessage, err = r.history.lastMessage(ctx, p.MXID); err != nil {
+			return nil, err
+		}
+		if c.LastMessage != nil {
+			c.LastMessage.SenderName = r.LM.DisplayName(c.LastMessage.Sender)
+		}
+		if c.Unread, err = r.history.unread(ctx, p.MXID); err != nil {
+			return nil, err
 		}
 		out = append(out, c)
 	}
@@ -381,4 +410,20 @@ func (r *Runtime) SendText(ctx context.Context, roomID id.RoomID, text string) (
 		return evtID, res.Error
 	}
 	return evtID, nil
+}
+
+// Messages returns up to limit events of roomID older than before (a
+// millisecond timestamp; 0 for the newest), newest first.
+func (r *Runtime) Messages(ctx context.Context, roomID id.RoomID, before int64, limit int) ([]StoredEvent, error) {
+	events, err := r.history.events(ctx, roomID, before, limit)
+	for i := range events {
+		events[i].SenderName = r.LM.DisplayName(events[i].Sender)
+	}
+	return events, err
+}
+
+// MarkRead records that the person has read roomID up to its newest event.
+// The read marker is kept on this device; it is not sent to the network yet.
+func (r *Runtime) MarkRead(ctx context.Context, roomID id.RoomID) error {
+	return r.history.markRead(ctx, roomID)
 }

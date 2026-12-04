@@ -152,6 +152,7 @@ dependencies:
   # The auto-reply rule engine, for the settings screen and the service.
   weft_autoreply: ^0.1.0
   weft_bridges: ^0.1.0
+  weft_local_bridge: ^0.1.0
   weft_call: ^0.1.0
   weft_design: ^0.1.0
   weft_domain: ^0.1.0

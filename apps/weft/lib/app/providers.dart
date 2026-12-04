@@ -13,6 +13,8 @@ import 'package:weft_sms/weft_sms.dart';
 
 import '../data/chat_repository.dart';
 import '../data/demo_repository.dart';
+import '../data/local_bridge_setup.dart';
+import '../data/local_chat_source.dart';
 import '../data/matrix_chat_repository.dart';
 import '../data/send_queue_source.dart';
 import '../data/sms_chat_repository.dart';
@@ -77,7 +79,10 @@ final chatRepositoryProvider = Provider<ChatRepository>((ref) {
     searchStore: stores.search,
     retention: stores.retention,
     settings: stores.settings,
-    localSources: [?ref.watch(smsRepositoryProvider)],
+    localSources: [
+      ?ref.watch(smsRepositoryProvider),
+      ?ref.watch(localBridgeSourceProvider),
+    ],
     onUploads: ref.watch(backgroundWorkProvider).reflectUploads,
   );
   ref.onDispose(repository.dispose);
@@ -108,6 +113,16 @@ final smsRepositoryProvider = Provider<SmsChatRepository?>((ref) {
     await platform.dispose();
   });
   return repository;
+});
+
+/// The on-device bridge as one more source in the merged inbox, when it is
+/// turned on; see [openLocalBridgeSource]. Null otherwise, like SMS off
+/// Android.
+final localBridgeSourceProvider = Provider<LocalChatSource?>((ref) {
+  if (kNoMatrix) return null;
+  final source = openLocalBridgeSource();
+  if (source != null) ref.onDispose(source.dispose);
+  return source;
 });
 
 /// The stored country calling code, or null when there isn't one.

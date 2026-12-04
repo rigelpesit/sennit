@@ -31,6 +31,8 @@
 //	logout        {login_id}                           (a user_login_id from whoami)
 //	list_chats    {}                                   -> [{room_id, name, is_dm, ...}]
 //	send_text     {room_id, text}                      -> {event_id}
+//	list_messages {room_id, before?, limit?}           -> [{event_id, sender, sender_name, is_own, type, content, ts}], newest first
+//	mark_read     {room_id}
 package main
 
 /*
@@ -277,6 +279,24 @@ func dispatch(method string, raw jsontext.Value) (any, error) {
 			return nil, err
 		}
 		return map[string]id.EventID{"event_id": evtID}, nil
+	case "list_messages":
+		p, err := params[struct {
+			RoomID id.RoomID `json:"room_id"`
+			Before int64     `json:"before"`
+			Limit  int       `json:"limit"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return r.Messages(ctx, p.RoomID, p.Before, p.Limit)
+	case "mark_read":
+		p, err := params[struct {
+			RoomID id.RoomID `json:"room_id"`
+		}](raw)
+		if err != nil {
+			return nil, err
+		}
+		return nil, r.MarkRead(ctx, p.RoomID)
 	default:
 		return nil, fmt.Errorf("unknown method %q", method)
 	}
