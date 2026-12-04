@@ -23,7 +23,7 @@ import 'person_blocker.dart';
 import 'profile_lookups.dart';
 import 'room_activity.dart';
 import 'send_queue_source.dart';
-import 'sms_chat_repository.dart';
+import 'local_chat_source.dart';
 
 /// Reads the whole of a picked file.
 ///
@@ -70,7 +70,7 @@ class MatrixChatRepository
     AttachmentBytesLoader readBytes = readAttachmentFile,
     VideoPosterLoader videoPoster = extractVideoPoster,
     ImageShrinker imageShrinker = shrinkImage,
-    SmsChatRepository? sms,
+    List<LocalChatSource> localSources = const [],
     void Function(List<UploadTask> tasks)? onUploads,
   }) : _store = store,
        _settings = settings,
@@ -80,7 +80,7 @@ class MatrixChatRepository
        _readBytes = readBytes,
        _videoPoster = videoPoster,
        _shrinkImage = imageShrinker,
-       _sms = sms,
+       _local = localSources,
        _onUploads = onUploads,
        _activity = RoomActivityLog(settings: settings) {
     // Rehydrate: stored handles and decisions rebuild the same partition the
@@ -121,25 +121,25 @@ class MatrixChatRepository
     ];
     unawaited(_seedActivity());
 
-    final sms = _sms;
-    if (sms != null) {
-      // SMS text goes through *this* repository's indexer rather than through a
-      // second one, so a hybrid query covers it without knowing SMS exists. The
-      // room id is resolved to a chat id at index time: a thread that has since
-      // been merged must file its rows under the merged conversation, or the
-      // search result opens a chat the inbox no longer shows.
-      sms.indexer = (roomId, messages, {String chatTitle = ''}) =>
+    for (final local in _local) {
+      // A local source's text goes through *this* repository's indexer rather
+      // than through a second one, so a hybrid query covers it without knowing
+      // the source exists. The room id is resolved to a chat id at index time:
+      // a thread that has since been merged must file its rows under the
+      // merged conversation, or the search result opens a chat the inbox no
+      // longer shows.
+      local.indexer = (roomId, messages, {String chatTitle = ''}) =>
           indexMessages(
             chatForRoom(roomId)?.id ?? roomId,
             messages,
             chatTitle: chatTitle,
           );
-      _smsSub = sms.updates.listen((_) => _rebuild());
-      // Not awaited, and it must not be: reading the provider is a method
-      // channel round trip, and the inbox has four other networks to draw
+      _localSubs.add(local.updates.listen((_) => _rebuild()));
+      // Not awaited, and it must not be: reading the SMS provider is a method
+      // channel round trip, and the inbox has other networks to draw
       // meanwhile. A phone where Sennit is not the default SMS app settles
       // immediately on "no threads" and nothing here ever fires again.
-      unawaited(sms.start());
+      unawaited(local.start());
     }
   }
 
@@ -164,9 +164,10 @@ class MatrixChatRepository
   /// that stands for them until the upload — and any retry of it — is over.
   final Expando<Uint8List> _shrunkBytes = Expando('shrunk photo');
 
-  /// SMS, when this device has it and Sennit holds the role. Null everywhere
-  /// else, which is the state every path below has to work in anyway.
-  final SmsChatRepository? _sms;
+  /// Chats that live on this device: SMS, when this device has it and Sennit
+  /// holds the role, and on-device bridges. Often empty, which is the state
+  /// every path below has to work in anyway.
+  final List<LocalChatSource> _local;
 
   /// Told about every change to the upload queue, so the app can keep
   /// uploads running — with their progress in a notification — after the user
@@ -187,7 +188,7 @@ class MatrixChatRepository
   /// What last happened in each room that moves it up the inbox. See
   /// [RoomActivityLog] for why that is not `Room.lastEvent`.
   final RoomActivityLog _activity;
-  StreamSubscription<void>? _smsSub;
+  final List<StreamSubscription<void>> _localSubs = [];
 
   final _chatsController = StreamController<List<Chat>>.broadcast();
   List<Chat> _chats = const [];
@@ -465,9 +466,14 @@ class MatrixChatRepository
     for (final room in _client.rooms) {
       seen.add(_networkOf(room));
     }
-    // SMS earns its place in the rail the same way: by there being threads on
-    // it. A phone where the role was declined has none and is offered none.
-    if (_sms?.chats.isNotEmpty ?? false) seen.add(ChatNetwork.sms);
+    // A local source earns its place in the rail the same way: by there being
+    // chats on it. A phone where the SMS role was declined has none and is
+    // offered none.
+    for (final local in _local) {
+      for (final chat in local.chats) {
+        seen.addAll(chat.sources.map((source) => source.network));
+      }
+    }
     // A bridge Weft has no network for is not one network but as many as
     // there are such bridges; the rail lists them by name from the chats.
     seen.remove(ChatNetwork.unknown);
@@ -513,11 +519,12 @@ class MatrixChatRepository
   }
 
   Future<TimelineSource?> _openTimeline(ChatSource source) async {
-    // An SMS leg is opened from the provider, not the homeserver, and is
-    // otherwise an ordinary source: the watermark rule interleaves it with a
-    // WhatsApp leg exactly as it interleaves two bridged ones.
-    if (source.network == ChatNetwork.sms) {
-      return _sms?.openTimeline(source.roomId);
+    // A local leg (an SMS thread, an on-device bridge's chat) is opened from
+    // its source, not the homeserver, and is otherwise an ordinary source: the
+    // watermark rule interleaves it with a WhatsApp leg exactly as it
+    // interleaves two bridged ones.
+    if (_isLocal(source)) {
+      return _localOwner(source.roomId)?.openTimeline(source.roomId);
     }
 
     final room = _client.getRoomById(source.roomId);
@@ -607,9 +614,9 @@ class MatrixChatRepository
         case MatrixTimelineSource():
           source.dispose();
         default:
-          // An SMS leg holds no subscription of its own; the repository that
-          // built it drops its cache so a reopen re-reads the provider.
-          _sms?.closeTimeline(source.roomId);
+          // A local leg holds no subscription of its own; the source that
+          // built it drops its cache so a reopen re-reads it.
+          _localOwner(source.roomId)?.closeTimeline(source.roomId);
       }
     }
     _timelines.remove(chatId);
@@ -618,8 +625,8 @@ class MatrixChatRepository
   @override
   Future<void> send(String chatId, String body, {ChatNetwork? via}) async {
     final source = _sendSource(chatId, via: via);
-    if (source.network == ChatNetwork.sms) {
-      await _requireSms().send(source.roomId, body);
+    if (_isLocal(source)) {
+      await _requireLocal(source).send(source.roomId, body);
       return;
     }
     final room = _roomFor(source);
@@ -662,7 +669,7 @@ class MatrixChatRepository
     // screen.
     final unreadBefore = <String, bool>{};
     for (final source in chat.sources) {
-      if (source.network == ChatNetwork.sms) continue;
+      if (_isLocal(source)) continue;
       final room = _client.getRoomById(source.roomId);
       if (room == null) continue;
       unreadBefore[room.id] = _unreadCountFor(room, room.lastEvent) > 0;
@@ -670,11 +677,12 @@ class MatrixChatRepository
 
     final target = _sendSource(chatId, via: via);
     String? eventId;
-    if (target.network == ChatNetwork.sms) {
-      // No custom keys on a text message, and none needed: `_ingest` leaves an
-      // existing thread's unread count alone for an outgoing message, so the
-      // SMS leg keeps its badge without anything being re-asserted.
-      await _requireSms().send(target.roomId, body);
+    if (_isLocal(target)) {
+      // No custom keys on a text message, and none needed: a local source
+      // leaves an existing thread's unread count alone for an outgoing
+      // message, so the leg keeps its badge without anything being
+      // re-asserted.
+      await _requireLocal(target).send(target.roomId, body);
     } else {
       eventId = await _roomFor(target).sendEvent({
         'msgtype': sdk.MessageTypes.Text,
@@ -730,8 +738,10 @@ class MatrixChatRepository
     ChatNetwork? via,
   }) async {
     final target = _sendSource(chatId, via: via);
-    if (target.network == ChatNetwork.sms) {
-      throw StateError('SMS cannot carry a calendar invitation');
+    if (_isLocal(target)) {
+      throw StateError(
+        '${target.network.label} cannot carry a calendar invitation',
+      );
     }
     final room = _roomFor(target);
     final uid =
@@ -1028,7 +1038,7 @@ class MatrixChatRepository
     if (chat == null) return const [];
     final members = <ChatMember>[];
     for (final source in chat.sources) {
-      if (source.network == ChatNetwork.sms) continue;
+      if (_isLocal(source)) continue;
       final room = _client.getRoomById(source.roomId);
       if (room == null) continue;
       final cached = refresh ? null : _members[room.id];
@@ -1107,7 +1117,7 @@ class MatrixChatRepository
     if (chat?.isPendingRequest ?? false) return;
 
     final source = _sendSource(chatId);
-    if (source.network == ChatNetwork.sms) return;
+    if (_isLocal(source)) return;
     final room = _client.getRoomById(source.roomId);
     // 25s server-side expiry: a lost "stopped" update clears itself.
     await room?.setTyping(typing, timeout: typing ? 25000 : null);
@@ -1207,9 +1217,11 @@ class MatrixChatRepository
 
   @override
   void setDeviceContacts(ContactBook contacts) {
-    // SMS titles come from the same book, and an SMS repository told about it
-    // rebuilds whether or not anything here changed.
-    _sms?.setContacts(contacts);
+    // Local chat titles (SMS) come from the same book, and a source told about
+    // it rebuilds whether or not anything here changed.
+    for (final local in _local) {
+      local.setContacts(contacts);
+    }
     if (contacts == _contacts) return;
     _contacts = contacts;
     _scheduleRebuild();
@@ -1233,8 +1245,8 @@ class MatrixChatRepository
     bool undisclosed = false,
   }) async {
     final target = _sendSource(chatId, via: via);
-    if (target.network == ChatNetwork.sms) {
-      throw StateError('SMS cannot carry a poll');
+    if (_isLocal(target)) {
+      throw StateError('${target.network.label} cannot carry a poll');
     }
     // The unstable type: it is the only one the mautrix bridges act on.
     await _roomFor(target).sendEvent(
@@ -1304,8 +1316,10 @@ class MatrixChatRepository
     ChatNetwork? via,
   }) async {
     final target = _sendSource(chatId, via: via);
-    if (target.network == ChatNetwork.sms) {
-      throw StateError('SMS cannot carry a location message');
+    if (_isLocal(target)) {
+      throw StateError(
+        '${target.network.label} cannot carry a location message',
+      );
     }
     final geoUri = 'geo:$latitude,$longitude';
     await _roomFor(target).sendEvent({
@@ -1588,8 +1602,8 @@ class MatrixChatRepository
     final legs = <BlockLeg>[];
     String? latest;
     for (final source in chat.sources) {
-      // SMS has no ignore list to put a number on.
-      if (source.network == ChatNetwork.sms) continue;
+      // A local leg has no ignore list to put a number on.
+      if (_isLocal(source)) continue;
       final room = _client.getRoomById(source.roomId);
       if (room == null || _isServiceChat(room)) continue;
       final peer = _peerOf(room);
@@ -2022,16 +2036,34 @@ class MatrixChatRepository
     return room;
   }
 
-  /// The SMS source, or a refusal the composer can show.
+  /// The local source that owns [roomId], if any.
+  LocalChatSource? _localOwner(String roomId) {
+    for (final local in _local) {
+      if (local.owns(roomId)) return local;
+    }
+    return null;
+  }
+
+  /// Whether [source] is a leg no homeserver knows: an SMS thread or an
+  /// on-device bridge's chat. An SMS leg counts even with SMS gone, so it is
+  /// refused rather than looked up as a room.
+  bool _isLocal(ChatSource source) =>
+      source.network == ChatNetwork.sms || _localOwner(source.roomId) != null;
+
+  /// The source that owns [source], or a refusal the composer can show.
   ///
-  /// Reached only when a chat carries an SMS leg, which cannot happen without
-  /// one — but the role can be handed to another app while a chat is open, and
-  /// "SMS is not available on this device" is a better answer than a null
-  /// dereference under the send button.
-  SmsChatRepository _requireSms() {
-    final sms = _sms;
-    if (sms == null) throw StateError('SMS is not available on this device');
-    return sms;
+  /// Reached only when a chat carries a local leg, which cannot happen without
+  /// its source — but the SMS role can be handed to another app while a chat
+  /// is open, and "SMS is not available on this device" is a better answer
+  /// than a null dereference under the send button.
+  LocalChatSource _requireLocal(ChatSource source) {
+    final local = _localOwner(source.roomId);
+    if (local == null) {
+      throw StateError(
+        '${source.network.label} is not available on this device',
+      );
+    }
+    return local;
   }
 
   @override
@@ -2272,6 +2304,11 @@ class MatrixChatRepository
     // over WhatsApp instead is worse than one that did not go.
     if (target.network == ChatNetwork.sms) {
       throw StateError('Sennit cannot send MMS attachments yet');
+    }
+    if (_isLocal(target)) {
+      throw StateError(
+        'Sennit cannot send attachments over ${target.network.label} yet',
+      );
     }
     final room = _roomFor(target);
     final maxUploadBytes = await _transport.maxUploadBytes();
@@ -2720,7 +2757,7 @@ class MatrixChatRepository
     final chat = _chatById[chatId];
     if (chat == null) return;
     for (final source in chat.sources) {
-      if (source.network == ChatNetwork.sms) continue;
+      if (_isLocal(source)) continue;
       final room = _client.getRoomById(source.roomId);
       if (room == null) continue;
       // The optimistic receipt would zero the badge right back out.
@@ -2813,8 +2850,8 @@ class MatrixChatRepository
     // A merged chat marks every leg read: the user has seen the conversation,
     // regardless of which network each message arrived on.
     for (final source in chat.sources) {
-      if (source.network == ChatNetwork.sms) {
-        await _sms?.markRead(source.roomId);
+      if (_isLocal(source)) {
+        await _localOwner(source.roomId)?.markRead(source.roomId);
         continue;
       }
       final room = _client.getRoomById(source.roomId);
@@ -2866,7 +2903,9 @@ class MatrixChatRepository
     }
     _activity.flush();
     await _sendFailureChanges.close();
-    await _smsSub?.cancel();
+    for (final sub in _localSubs) {
+      await sub.cancel();
+    }
     await _uploadSub?.cancel();
     _profileLane.close();
     _rebuildDebounce?.cancel();
@@ -2935,12 +2974,14 @@ class MatrixChatRepository
       if (_isServiceChat(room)) service.add(room.id);
     }
     _serviceChatIds = service;
-    // Into the *same* map, not appended to the result: this is what makes an
-    // SMS thread a candidate for [_applyMerges] rather than a row that is only
-    // ever shown on its own. A number the user has merged with their WhatsApp
-    // handle folds into one conversation from here on.
-    for (final chat in _sms?.chats ?? const <Chat>[]) {
-      byRoom[chat.id] = chat;
+    // Into the *same* map, not appended to the result: this is what makes a
+    // local chat (an SMS thread) a candidate for [_applyMerges] rather than a
+    // row that is only ever shown on its own. A number the user has merged
+    // with their WhatsApp handle folds into one conversation from here on.
+    for (final local in _local) {
+      for (final chat in local.chats) {
+        byRoom[chat.id] = chat;
+      }
     }
 
     // A conversation nothing happened to keeps the object it had. The list is
@@ -3119,12 +3160,14 @@ class MatrixChatRepository
     // `phoneE164` on both sides and raises `phoneExact` at 0.95, so an SMS
     // thread and a WhatsApp chat for one number become a suggestion in the
     // existing merge screen, with the existing "Same phone number" evidence.
-    for (final handle in _sms?.handles ?? const <NetworkHandle>[]) {
-      _graph.upsertHandle(handle);
-      // Through the same guard as the rooms above, which it was not before: an
-      // SMS thread is rewritten on every rebuild, and the rebuilds come every
-      // 300ms once the inbox is live.
-      _persistHandle(handle);
+    for (final local in _local) {
+      for (final handle in local.handles) {
+        _graph.upsertHandle(handle);
+        // Through the same guard as the rooms above: a local thread is
+        // rewritten on every rebuild, and the rebuilds come every 300ms once
+        // the inbox is live.
+        _persistHandle(handle);
+      }
     }
   }
 

@@ -7,19 +7,10 @@ import 'package:weft_sms/weft_sms.dart';
 
 import '../services/contacts/contact_book.dart';
 import '../services/sms/sms_platform.dart';
+import 'local_chat_source.dart';
 
 /// Hands loaded SMS bodies to the search index.
-///
-/// The same signature as `ChatRepository.indexMessages`, so the composing
-/// repository can pass its own method straight in — SMS text goes
-/// through the one index every other network's text goes through, rather than
-/// into a second one that a hybrid query would have to remember to ask.
-typedef SmsMessageIndexer =
-    void Function(
-      String roomId,
-      List<WeftMessage> messages, {
-      String chatTitle,
-    });
+typedef SmsMessageIndexer = LocalMessageIndexer;
 
 /// One SMS thread's history, as the merged timeline reads any other room's.
 ///
@@ -138,7 +129,7 @@ class SmsTimelineSource extends TimelineSource {
 /// Everything that decides anything is in `weft_sms`, in pure Dart: what a
 /// provider row means, what a number normalises to, and whether an SMS address
 /// is the same person as a WhatsApp handle. This class holds state and moves it.
-class SmsChatRepository {
+class SmsChatRepository implements LocalChatSource {
   SmsChatRepository({
     required SmsGateway gateway,
     PhoneNumberParser parser = const PhoneNumberParser(),
@@ -153,6 +144,7 @@ class SmsChatRepository {
   /// Settable rather than constructor state because the indexer is the
   /// composing repository's own `indexMessages`, and that repository does not
   /// exist yet at the moment this one is built.
+  @override
   SmsMessageIndexer? indexer;
 
   SmsPlatformStatus _status = SmsPlatformStatus.unsupported;
@@ -165,6 +157,7 @@ class SmsChatRepository {
   /// Applied at read time rather than written into each [SmsThread], so a
   /// thread loaded before contacts were allowed — every thread, on the run the
   /// permission is granted — is renamed by the same rebuild as a new one.
+  @override
   void setContacts(ContactBook contacts) {
     if (contacts == _contacts) return;
     _contacts = contacts;
@@ -202,6 +195,7 @@ class SmsChatRepository {
 
   /// Fires whenever the inbox's SMS rows changed. The composing repository
   /// rebuilds on it, exactly as it rebuilds on a Matrix sync.
+  @override
   Stream<void> get updates => _updates.stream;
 
   SmsPlatformStatus get status => _status;
@@ -214,6 +208,7 @@ class SmsChatRepository {
   /// for the same number is the merge engine's decision, reached from the
   /// evidence [handles] contributes — a chat that merged itself would bypass
   /// the confirmation the user is owed.
+  @override
   List<Chat> get chats {
     final out = [
       for (final entry in _threads.entries)
@@ -243,6 +238,7 @@ class SmsChatRepository {
   /// one: the merge scorer compares names and avatars as well as numbers, so
   /// "Anna" over SMS and "Anna" on WhatsApp are a suggestion even when one of
   /// the two numbers could not be read as E.164.
+  @override
   List<NetworkHandle> get handles => [
     for (final thread in _threads.values)
       if (!thread.isGroup)
@@ -258,6 +254,7 @@ class SmsChatRepository {
   /// Safe to call on a device with no telephony and on a phone where another
   /// app is the default: both settle on an empty [chats] and no subscriptions,
   /// which is the state Weft has to work perfectly in anyway.
+  @override
   Future<void> start() async {
     _status = await _gateway.status();
     if (!_status.isReady) {
@@ -349,6 +346,7 @@ class SmsChatRepository {
     _emit();
   }
 
+  @override
   bool owns(String roomId) => isSmsRoomId(roomId);
 
   /// The thread [roomId] names, or null when the provider has never shown it.
@@ -358,6 +356,7 @@ class SmsChatRepository {
   ///
   /// Null when SMS is not available at all, which is what sends the caller down
   /// its "this leg is unreachable" path rather than into an empty conversation.
+  @override
   Future<TimelineSource?> openTimeline(String roomId) async {
     if (!isSmsRoomId(roomId)) return null;
     final existing = _sources[roomId];
@@ -383,12 +382,14 @@ class SmsChatRepository {
   }
 
   /// Releases an open thread's source when the user navigates away.
+  @override
   void closeTimeline(String roomId) => _sources.remove(roomId);
 
   /// Sends [body] to the thread [roomId] names.
   ///
   /// Throws rather than returning a failure, matching the Matrix send path: a
   /// message that could not leave the composer has to reach the composer.
+  @override
   Future<void> send(String roomId, String body) async {
     final thread = _threads[roomId];
     if (thread == null) {
@@ -417,6 +418,7 @@ class SmsChatRepository {
   /// The provider, not a local flag: Sennit holds the default-SMS role, so its
   /// idea of what has been read is the phone's — a notification the user
   /// dismissed here must not still be unread for the next app that looks.
+  @override
   Future<void> markRead(String roomId) async {
     if (!_status.isReady) return;
     final thread = _threads[roomId];
@@ -436,6 +438,7 @@ class SmsChatRepository {
     _emit();
   }
 
+  @override
   Future<void> dispose() async {
     await _incomingSub?.cancel();
     await _statusSub?.cancel();

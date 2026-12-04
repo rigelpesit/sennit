@@ -77,7 +77,7 @@ final chatRepositoryProvider = Provider<ChatRepository>((ref) {
     searchStore: stores.search,
     retention: stores.retention,
     settings: stores.settings,
-    sms: ref.watch(smsRepositoryProvider),
+    localSources: [?ref.watch(smsRepositoryProvider)],
     onUploads: ref.watch(backgroundWorkProvider).reflectUploads,
   );
   ref.onDispose(repository.dispose);
